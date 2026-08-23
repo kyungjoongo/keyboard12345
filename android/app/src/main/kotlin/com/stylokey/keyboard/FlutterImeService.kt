@@ -31,16 +31,75 @@ class FlutterImeService : InputMethodService() {
     // ── Prevent IME from going full-screen ─────────────────────────────────
     override fun onEvaluateFullscreenMode(): Boolean = false
 
-    /** currentInputConnection이 null일 경우 50ms 후 1회 재시도 */
+    // ── InputConnection 직렬 실행 큐 ────────────────────────────────────────
+    // currentInputConnection이 일시적으로 null이면 해당 편집만 지연되어 뒤따르는
+    // 편집보다 나중에 적용될 수 있다(= 글자 순서가 뒤바뀜). 큐에 쌓아 두고
+    // 순서를 보존한 채로 한꺼번에 흘려보낸다.
+    private val pendingActions = ArrayDeque<(android.view.inputmethod.InputConnection) -> Unit>()
+    private var flushScheduled = false
+
     private fun withInputConnection(action: (android.view.inputmethod.InputConnection) -> Unit) {
         val ic = currentInputConnection
-        if (ic != null) {
+        if (ic != null && pendingActions.isEmpty()) {
             action(ic)
-        } else {
-            mainHandler.postDelayed({
-                currentInputConnection?.let(action)
-            }, 50)
+            return
         }
+        pendingActions.addLast(action)
+        scheduleFlush(0)
+    }
+
+    private fun scheduleFlush(attempt: Int) {
+        if (flushScheduled) return
+        flushScheduled = true
+        mainHandler.postDelayed({
+            flushScheduled = false
+            val ic = currentInputConnection
+            if (ic == null) {
+                if (attempt < 5) scheduleFlush(attempt + 1) else pendingActions.clear()
+                return@postDelayed
+            }
+            ic.beginBatchEdit()
+            while (pendingActions.isNotEmpty()) pendingActions.removeFirst()(ic)
+            ic.endBatchEdit()
+        }, 20)
+    }
+
+    // ── 자체 편집 추적 ──────────────────────────────────────────────────────
+    // onUpdateSelection은 대상 앱이 비동기로 호출하므로, 빠르게 입력하면 이미
+    // 지나간 상태를 뒤늦게 알려 온다. 그 값을 "사용자가 커서를 옮겼다"로 오해하면
+    // 조합 중이던 음절이 제멋대로 확정되어 버린다. 우리가 만든 편집의 결과를
+    // 예측해 두고, 예측과 맞거나 아직 반영되지 않은 편집이 남아 있으면 무시한다.
+    private var expectedSelStart = -1
+    private var expectedSelEnd = -1
+    private var composingLen = 0
+    private var selfEditsInFlight = 0
+
+    /** composing 영역이 [text]로 확정 커밋됨 */
+    private fun expectCommit(text: String) {
+        selfEditsInFlight++
+        if (expectedSelEnd < 0) return
+        expectedSelEnd = expectedSelEnd - composingLen + text.length
+        expectedSelStart = expectedSelEnd
+        composingLen = 0
+    }
+
+    /** composing 영역이 [text]로 교체됨 (빈 문자열이면 조합 종료) */
+    private fun expectCompose(text: String) {
+        selfEditsInFlight++
+        if (expectedSelEnd < 0) return
+        expectedSelEnd = expectedSelEnd - composingLen + text.length
+        expectedSelStart = expectedSelEnd
+        composingLen = text.length
+    }
+
+    /** 커서 앞 [n]글자 삭제 */
+    private fun expectDelete(n: Int) {
+        selfEditsInFlight++
+        if (expectedSelEnd < 0) return
+        val d = minOf(n, expectedSelEnd)
+        expectedSelEnd -= d
+        expectedSelStart = expectedSelEnd
+        composingLen = maxOf(0, composingLen - d)
     }
 
     override fun onCreate() {
@@ -63,20 +122,44 @@ class FlutterImeService : InputMethodService() {
                     when (call.method) {
                         "commitText" -> {
                             val text = call.argument<String>("text") ?: ""
+                            expectCommit(text)
                             withInputConnection { ic -> ic.commitText(text, 1) }
                             result.success(null)
                         }
                         "setComposingText" -> {
                             val text = call.argument<String>("text") ?: ""
+                            expectCompose(text)
                             withInputConnection { ic ->
                                 if (text.isEmpty()) ic.finishComposingText()
                                 else ic.setComposingText(text, 1)
                             }
                             result.success(null)
                         }
+                        // 확정 커밋 + 다음 조합 설정을 한 번의 배치로 처리.
+                        // 두 번의 개별 호출 사이에 앱이 중간 상태를 관찰해
+                        // 조합이 끊기는 문제를 막는다.
+                        "commitAndCompose" -> {
+                            val commit = call.argument<String>("commit") ?: ""
+                            val composing = call.argument<String>("composing") ?: ""
+                            expectCommit(commit)
+                            expectCompose(composing)
+                            selfEditsInFlight--  // 배치 1회 = 편집 1회로 계산
+                            withInputConnection { ic ->
+                                ic.beginBatchEdit()
+                                if (commit.isNotEmpty()) ic.commitText(commit, 1)
+                                if (composing.isEmpty()) ic.finishComposingText()
+                                else ic.setComposingText(composing, 1)
+                                ic.endBatchEdit()
+                            }
+                            result.success(null)
+                        }
                         // 더블탭 업그레이드용: 기존 composing/committed 글자를 지우고 새 글자로 교체
                         "replaceComposing" -> {
                             val newText = call.argument<String>("text") ?: ""
+                            expectCompose("")   // finishComposingText
+                            expectDelete(1)
+                            expectCompose(newText)
+                            selfEditsInFlight -= 2  // 배치 1회 = 편집 1회로 계산
                             withInputConnection { ic ->
                                 ic.beginBatchEdit()
                                 ic.finishComposingText()          // 현재 composing 확정
@@ -91,6 +174,7 @@ class FlutterImeService : InputMethodService() {
                         // 자판 전환 시 composing을 원자적으로 commit + 종료
                         "switchModeCommit" -> {
                             val text = call.argument<String>("text") ?: ""
+                            expectCommit(text)
                             withInputConnection { ic ->
                                 ic.beginBatchEdit()
                                 if (text.isNotEmpty()) {
@@ -102,6 +186,7 @@ class FlutterImeService : InputMethodService() {
                             result.success(null)
                         }
                         "deleteSurroundingText" -> {
+                            expectDelete(1)
                             withInputConnection { ic -> ic.deleteSurroundingText(1, 0) }
                             result.success(null)
                         }
@@ -120,6 +205,9 @@ class FlutterImeService : InputMethodService() {
                         "replaceTextBeforeCursor" -> {
                             val oldLen = call.argument<Int>("oldLen") ?: 0
                             val newText = call.argument<String>("newText") ?: ""
+                            expectDelete(oldLen)
+                            expectCommit(newText)
+                            selfEditsInFlight--  // 배치 1회 = 편집 1회로 계산
                             withInputConnection { ic ->
                                 ic.beginBatchEdit()
                                 ic.deleteSurroundingText(oldLen, 0)
@@ -234,6 +322,16 @@ class FlutterImeService : InputMethodService() {
         }
     }
 
+    override fun onStartInput(info: EditorInfo?, restarting: Boolean) {
+        super.onStartInput(info, restarting)
+        // 새 입력 필드 → 커서 예측 상태를 실제 위치로 리셋
+        expectedSelStart = info?.initialSelStart ?: -1
+        expectedSelEnd = info?.initialSelEnd ?: -1
+        composingLen = 0
+        selfEditsInFlight = 0
+        pendingActions.clear()
+    }
+
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         flutterEngine?.lifecycleChannel?.appIsResumed()
@@ -258,13 +356,29 @@ class FlutterImeService : InputMethodService() {
         candidatesStart: Int, candidatesEnd: Int
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
-        // composing 영역이 있는 상태에서 커서가 composing 끝 위치 밖으로 이동하면
-        // (사용자가 직접 커서를 옮긴 것) → composing 확정 + composer 초기화
+
+        // 1) 우리가 만든 편집의 결과가 그대로 도착 → 최신 상태를 따라잡았다.
+        if (newSelStart == expectedSelStart && newSelEnd == expectedSelEnd) {
+            selfEditsInFlight = 0
+            return
+        }
+        // 2) 아직 반영되지 않은 자체 편집이 남아 있다 → 뒤늦게 도착한(stale) 콜백이므로 무시.
+        //    빠르게 타이핑할 때 이 콜백을 커서 이동으로 오인해 조합이 끊기던 문제.
+        if (selfEditsInFlight > 0) {
+            selfEditsInFlight--
+            return
+        }
+        // 3) 여기까지 왔다면 사용자가 직접 커서를 옮긴 것.
+        //    composing 영역이 있는 상태에서 커서가 composing 끝 밖으로 이동했으면
+        //    composing 확정 + composer 초기화.
         if (candidatesStart >= 0 && candidatesEnd >= 0 &&
             (newSelStart != newSelEnd || newSelEnd != candidatesEnd)) {
             currentInputConnection?.finishComposingText()
+            composingLen = 0
             channel?.invokeMethod("cursorMoved", null)
         }
+        expectedSelStart = newSelStart
+        expectedSelEnd = newSelEnd
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {

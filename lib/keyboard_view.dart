@@ -6,6 +6,61 @@ import 'korean_composer.dart';
 
 const _channel = MethodChannel('com.example.keyboard12345/ime');
 
+// ── 키캡 입체감 ────────────────────────────────────────────────────────────────
+
+/// 눌리지 않은 키가 배경에서 떠 있는 높이(dp). 이 값만큼 아래에 "옆면"이 그려지고,
+/// 키를 누르면 그 두께가 0으로 줄면서 실제로 눌려 들어가는 느낌을 낸다.
+const double _kKeyDepth = 4.0;
+const double _kKeyRadius = 10.0;
+
+/// [c]의 명도를 [amount]만큼 올리거나(양수) 내린다(음수).
+Color _shade(Color c, double amount) {
+  final hsl = HSLColor.fromColor(c);
+  return hsl.withLightness((hsl.lightness + amount).clamp(0.0, 1.0)).toColor();
+}
+
+/// 키 옆면(두께) 색. 밝은 키는 절대량으로, 어두운 키는 비율로 어둡게 해야
+/// 라이트/다크 테마 양쪽에서 검게 뭉개지지 않고 두께가 보인다.
+Color _edgeColor(Color face) {
+  final hsl = HSLColor.fromColor(face);
+  final l = hsl.lightness > 0.35
+      ? hsl.lightness - 0.15
+      : hsl.lightness * 0.5;
+  return hsl.withLightness(l.clamp(0.0, 1.0)).toColor();
+}
+
+/// 키캡 장식. [t]는 눌림 정도(0=떠 있음, 1=완전히 눌림).
+BoxDecoration _keyCapDecoration(Color face, double t) {
+  final sunk = _kKeyDepth * t;          // 키가 가라앉은 거리
+  final edge = _kKeyDepth - sunk;       // 남아 있는 옆면 두께
+  return BoxDecoration(
+    // 위가 밝고 아래가 어두운 미세한 그라데이션 → 볼록한 키캡
+    gradient: LinearGradient(
+      begin: Alignment.topCenter,
+      end: Alignment.bottomCenter,
+      colors: [_shade(face, 0.04), face, _shade(face, -0.03)],
+      stops: const [0.0, 0.55, 1.0],
+    ),
+    borderRadius: BorderRadius.circular(_kKeyRadius),
+    boxShadow: [
+      // 옆면: blur 0 → 같은 모양이 아래로 밀려 그려지며 두께가 된다
+      if (edge > 0.05)
+        BoxShadow(
+          color: _edgeColor(face),
+          offset: Offset(0, edge),
+          blurRadius: 0,
+        ),
+      // 바닥 그림자
+      BoxShadow(
+        color: Color.fromRGBO(0, 0, 0, 0.22 * (1 - t) + 0.06),
+        offset: Offset(0, edge + 1.5),
+        blurRadius: 4,
+        spreadRadius: -0.5,
+      ),
+    ],
+  );
+}
+
 // ── Theme ──────────────────────────────────────────────────────────────────────
 
 class KeyboardTheme {
@@ -395,8 +450,11 @@ class _KeyboardViewState extends State<KeyboardView> {
   int _lastKeyMs = 0;
   int _tapCount = 0;
   static const _doubleTapMs = 300;
-  int _lastAnyKeyMs = 0; // 모든 키 입력 디바운스용
-  static const _debounceMs = 25; // 25ms 이내 연속 터치 무시 (고스트 터치 방지)
+  String? _lastAnyKey;   // 디바운스 대상 키
+  int _lastAnyKeyMs = 0; // 디바운스용 타임스탬프
+  // 25ms 이내에 "같은 키"가 다시 들어오면 고스트 터치로 보고 무시.
+  // 서로 다른 키까지 막으면 두 손가락으로 빠르게 칠 때 입력이 통째로 씹힌다.
+  static const _debounceMs = 25;
 
   /// 숫자 모드 더블탭 업그레이드
   static const Map<String, String> _numberDoubleMap = {
@@ -465,11 +523,28 @@ class _KeyboardViewState extends State<KeyboardView> {
     }
   }
 
-  void _setComposing(String text) {
+  /// 확정된 음절 커밋 + 조합 중 음절 갱신을 한 번에 처리한다.
+  /// 두 번의 개별 IME 호출로 나누면 그 사이에 앱이 중간 상태를 보고
+  /// selection 콜백을 되쏘아 조합이 끊기는 경우가 있다.
+  void _flushComposer() {
+    final pending = _composer.pending;
+    final composing = _composer.composing;
+    if (pending.isNotEmpty) _composer.clearPending();
+
     if (_isPreview) {
-      setState(() => _previewUpdate(_previewBase, text));
+      setState(() {
+        if (pending.isNotEmpty) _previewUpdate(_previewBase + pending, '');
+        _previewUpdate(_previewBase, composing);
+      });
+      return;
+    }
+    if (pending.isEmpty) {
+      _channel.invokeMethod('setComposingText', {'text': composing});
     } else {
-      _channel.invokeMethod('setComposingText', {'text': text});
+      _channel.invokeMethod(
+        'commitAndCompose',
+        {'commit': pending, 'composing': composing},
+      );
     }
   }
 
@@ -521,9 +596,10 @@ class _KeyboardViewState extends State<KeyboardView> {
   // ── Key handlers ──────────────────────────────────────────────────────────
 
   void _onKey(String key) {
-    // 고스트 터치 방지: 25ms 이내 연속 터치 무시
+    // 고스트 터치 방지: 25ms 이내에 같은 키가 다시 들어오면 무시
     final now = DateTime.now().millisecondsSinceEpoch;
-    if ((now - _lastAnyKeyMs) < _debounceMs) return;
+    if (key == _lastAnyKey && (now - _lastAnyKeyMs) < _debounceMs) return;
+    _lastAnyKey = key;
     _lastAnyKeyMs = now;
 
     if (_mode == KeyboardMode.korean) {
@@ -581,12 +657,7 @@ class _KeyboardViewState extends State<KeyboardView> {
     if (_layoutType == 'full' || !_multiTapUpgradeEnabled) {
       // 풀키보드이거나 연타 업그레이드 옵션이 꺼진 경우: 일반 두벌식 입력만 처리
       _composer.input(key);
-      final pending = _composer.pending;
-      if (pending.isNotEmpty) {
-        _commitText(pending);
-        _composer.clearPending();
-      }
-      _setComposing(_composer.composing);
+      _flushComposer();
       return;
     }
     final nowMs = DateTime.now().millisecondsSinceEpoch;
@@ -610,12 +681,7 @@ class _KeyboardViewState extends State<KeyboardView> {
       }
       // 받침 위치에서는 ㅉ 불가 → 독립 자음으로 입력
       _composer.input(upgraded3);
-      final pending = _composer.pending;
-      if (pending.isNotEmpty) {
-        _commitText(pending);
-        _composer.clearPending();
-      }
-      _setComposing(_composer.composing);
+      _flushComposer();
       return;
     }
 
@@ -640,35 +706,24 @@ class _KeyboardViewState extends State<KeyboardView> {
         return;
       }
       _composer.input(upgraded);
-      final pending = _composer.pending;
-      if (pending.isNotEmpty) {
-        _commitText(pending);
-        _composer.clearPending();
-      }
-      _setComposing(_composer.composing);
+      _flushComposer();
       return;
     }
 
     // ── 1번 탭 (또는 4번 이상): 일반 입력 ────────────────────────────────
     _composer.input(key);
-    final pending = _composer.pending;
-    if (pending.isNotEmpty) {
-      _commitText(pending);
-      _composer.clearPending();
-    }
-    _setComposing(_composer.composing);
+    _flushComposer();
     // 키보드 UI 자체는 변하지 않으므로 setState 불필요
   }
 
   void _onDelete() {
+    // 삭제 후 같은 키를 다시 누르면 연타 업그레이드로 오인해 엉뚱한 자모가
+    // 들어가던 문제 → 삭제 시점에 연타 상태를 끊는다.
+    _lastKey = null;
+    _tapCount = 0;
     if (_mode == KeyboardMode.korean) {
       final hadComposing = _composer.backspace();
-      final pending = _composer.pending;
-      if (pending.isNotEmpty) {
-        _commitText(pending);
-        _composer.clearPending();
-      }
-      _setComposing(_composer.composing);
+      _flushComposer();
       if (!hadComposing) _deleteBack();
       // 삭제 시 키보드 UI 자체는 변하지 않으므로 setState 불필요
     } else {
@@ -1338,6 +1393,13 @@ class _KeyboardViewState extends State<KeyboardView> {
       KeyboardMode.symbol => _symbolRows,
       KeyboardMode.emoji => _layoutType == 'full' ? _koreanFullRows : _koreanRows,
     };
+    // 한글 자모는 획이 굵고 판별이 중요하므로 크게. 5키 레이아웃은 키 폭이
+    // 넓으므로 더 키우고, 풀키보드(10키)는 폭에 맞춰 조금 작게.
+    final isKorean = _mode == KeyboardMode.korean;
+    final keyFont = isKorean
+        ? (_layoutType == 'full' ? 23.0 : 30.0)
+        : 20.0;
+
     return [
       // 숫자행 (숫자 모드에선 중복이므로 제외)
       if (_showNumberRow && _mode != KeyboardMode.number && _mode != KeyboardMode.symbol)
@@ -1351,18 +1413,20 @@ class _KeyboardViewState extends State<KeyboardView> {
             theme: _theme,
             showPopup: _isPreview,
             animate: true,
+            fontSize: 18,
           ),
         ),
       ...rows.map((row) => Expanded(
             child: _KeyRow(
               keys: row,
               caps: _capsLock && _mode == KeyboardMode.english,
-              bold: _mode == KeyboardMode.korean,
+              bold: isKorean,
               onKey: _onKey,
               onKeyDown: _triggerFeedback,
               theme: _theme,
               showPopup: _isPreview,
               animate: true,
+              fontSize: keyFont,
             ),
           )),
     ];
@@ -1407,7 +1471,7 @@ class _KeyboardViewState extends State<KeyboardView> {
             child: Text(
               isKorean ? '한' : 'EN',
               style: TextStyle(
-                fontSize: 13,
+                fontSize: 16,
                 fontWeight: FontWeight.w600,
                 color: _theme.actionKeyText,
               ),
@@ -1430,7 +1494,7 @@ class _KeyboardViewState extends State<KeyboardView> {
             child: Text(
               (isNumber || isSymbol) ? '가/a' : '123',
               style: TextStyle(
-                fontSize: 13,
+                fontSize: 15,
                 fontWeight: FontWeight.w600,
                 color: _theme.actionKeyText,
               ),
@@ -1453,16 +1517,16 @@ class _KeyboardViewState extends State<KeyboardView> {
             child: isKorean
                 ? Text('쌍',
                     style: TextStyle(
-                        fontSize: 13,
+                        fontSize: 17,
                         fontWeight: FontWeight.w700,
                         color: _theme.actionKeyText))
                 : isEnglish
                     ? Icon(Icons.keyboard_capslock,
-                        size: 20, color: _theme.actionKeyText)
+                        size: 22, color: _theme.actionKeyText)
                     : isSymbol
                         ? Text('ABC',
                             style: TextStyle(
-                                fontSize: 12,
+                                fontSize: 14,
                                 fontWeight: FontWeight.w600,
                                 color: _theme.actionKeyText))
                         : const SizedBox(),
@@ -1484,7 +1548,7 @@ class _KeyboardViewState extends State<KeyboardView> {
             animate: true,
             child: Text(
               isEmoji ? '⌨️' : '😊',
-              style: const TextStyle(fontSize: 16),
+              style: const TextStyle(fontSize: 18),
             ),
           ),
           _ActionKey(
@@ -1503,7 +1567,7 @@ class _KeyboardViewState extends State<KeyboardView> {
             repeatOnHold: true,
             animate: true,
             child: Icon(Icons.backspace_outlined,
-                size: 20, color: _theme.actionKeyText),
+                size: 22, color: _theme.actionKeyText),
           ),
         ],
       ),
@@ -1522,6 +1586,7 @@ class _KeyRow extends StatelessWidget {
   final KeyboardTheme theme;
   final bool showPopup;
   final bool animate;
+  final double fontSize;
 
   const _KeyRow({
     required this.keys,
@@ -1532,14 +1597,16 @@ class _KeyRow extends StatelessWidget {
     this.bold = false,
     this.showPopup = false,
     this.animate = true,
+    this.fontSize = 19,
   });
 
   @override
   Widget build(BuildContext context) {
-    // 키가 많을수록 가로 패딩 축소 (영문 10개 → 1px, 한글 5개 → 3px)
-    final keyPad = keys.length >= 8 ? 1.0 : 3.0;
+    // 키가 많을수록 가로 패딩 축소 (영문 10개 → 1.5px, 한글 5개 → 3px)
+    final keyPad = keys.length >= 8 ? 1.5 : 3.0;
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 2, horizontal: 4),
+      // 세로 여백은 키 옆면·그림자가 들어갈 자리까지 감안
+      padding: const EdgeInsets.symmetric(vertical: 3, horizontal: 4),
       child: Row(
         children: keys
             .map((k) => Expanded(
@@ -1552,6 +1619,7 @@ class _KeyRow extends StatelessWidget {
                     horizontalPad: keyPad,
                     showPopup: showPopup,
                     animate: animate,
+                    fontSize: fontSize,
                   ),
                 ))
             .toList(),
@@ -1569,6 +1637,7 @@ class _CharKey extends StatefulWidget {
   final double horizontalPad;
   final bool showPopup;
   final bool animate;
+  final double fontSize;
 
   const _CharKey({
     required this.label,
@@ -1579,6 +1648,7 @@ class _CharKey extends StatefulWidget {
     this.horizontalPad = 3,
     this.showPopup = false,
     this.animate = true,
+    this.fontSize = 19,
   });
 
   @override
@@ -1634,13 +1704,25 @@ class _CharKeyState extends State<_CharKey>
           color: Colors.transparent,
           child: Container(
             decoration: BoxDecoration(
-              color: widget.theme.charKey,
-              borderRadius: BorderRadius.circular(8),
-              boxShadow: const [
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [
+                  _shade(widget.theme.charKey, 0.05),
+                  widget.theme.charKey,
+                ],
+              ),
+              borderRadius: BorderRadius.circular(12),
+              boxShadow: [
                 BoxShadow(
-                  color: Color(0x66000000),
-                  blurRadius: 8,
-                  offset: Offset(0, -2),
+                  color: _edgeColor(widget.theme.charKey),
+                  offset: const Offset(0, 3),
+                  blurRadius: 0,
+                ),
+                const BoxShadow(
+                  color: Color(0x59000000),
+                  blurRadius: 12,
+                  offset: Offset(0, 2),
                 ),
               ],
             ),
@@ -1648,9 +1730,10 @@ class _CharKeyState extends State<_CharKey>
             child: Text(
               widget.label,
               style: TextStyle(
-                fontSize: 28,
+                fontSize: widget.fontSize * 1.35,
+                height: 1.0,
                 color: widget.theme.charKeyText,
-                fontWeight: FontWeight.w500,
+                fontWeight: widget.bold ? FontWeight.w700 : FontWeight.w500,
               ),
             ),
           ),
@@ -1707,30 +1790,19 @@ class _CharKeyState extends State<_CharKey>
           builder: (ctx, child) {
             final t = _curve.value;
             final tC = t.clamp(0.0, 1.0);
-            final scale = 1.0 - 0.04 * t;
+            final face = Color.lerp(
+              widget.theme.charKey,
+              widget.theme.charKeyPressed,
+              tC,
+            )!;
             return Transform(
+              // 옆면 두께만큼 키가 실제로 내려앉는다
               transform: Matrix4.identity()
-                ..translate(0.0, 1.5 * tC)
-                ..scale(scale),
+                ..translate(0.0, _kKeyDepth * tC)
+                ..scale(1.0 - 0.02 * t),
               alignment: Alignment.center,
               child: DecoratedBox(
-                decoration: BoxDecoration(
-                  color: Color.lerp(
-                    widget.theme.charKey,
-                    widget.theme.charKeyPressed,
-                    tC,
-                  ),
-                  borderRadius: BorderRadius.circular(5),
-                  boxShadow: tC < 0.99
-                      ? [
-                          BoxShadow(
-                            color: Color.fromRGBO(0, 0, 0, 0.25 * (1 - tC)),
-                            offset: Offset(0, (1 - tC) * 2),
-                            blurRadius: 2,
-                          ),
-                        ]
-                      : null,
-                ),
+                decoration: _keyCapDecoration(face, tC),
                 child: SizedBox.expand(
                   child: Center(child: child),
                 ),
@@ -1740,9 +1812,10 @@ class _CharKeyState extends State<_CharKey>
           child: Text(
             widget.label,
             style: TextStyle(
-              fontSize: 18,
+              fontSize: widget.fontSize,
+              height: 1.0,
               color: widget.theme.charKeyText,
-              fontWeight: widget.bold ? FontWeight.w700 : FontWeight.w400,
+              fontWeight: widget.bold ? FontWeight.w700 : FontWeight.w500,
             ),
           ),
         ),
@@ -1919,33 +1992,24 @@ class _ActionKeyState extends State<_ActionKey>
                 final tC = t.clamp(0.0, 1.0);
                 return Transform(
                   transform: Matrix4.identity()
-                    ..translate(0.0, 1.5 * tC)
-                    ..scale(1.0 - 0.04 * t),
+                    ..translate(0.0, _kKeyDepth * tC)
+                    ..scale(1.0 - 0.02 * t),
                   alignment: Alignment.center,
                   child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: _bgColor(tC),
-                      borderRadius: BorderRadius.circular(5),
-                      boxShadow: tC < 0.99
-                          ? [
-                              BoxShadow(
-                                color: Color.fromRGBO(0, 0, 0, 0.25 * (1 - tC)),
-                                offset: Offset(0, (1 - tC) * 2),
-                                blurRadius: 2,
-                              ),
-                            ]
-                          : null,
-                    ),
+                    decoration: _keyCapDecoration(_bgColor(tC), tC),
                     child: SizedBox(
-                      height: 58,
+                      height: 56,
                       child: Center(child: child),
                     ),
                   ),
                 );
               },
               child: DefaultTextStyle(
-                style:
-                    TextStyle(color: widget.theme.actionKeyText, fontSize: 14),
+                style: TextStyle(
+                  color: widget.theme.actionKeyText,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                ),
                 child: widget.child,
               ),
             ),
