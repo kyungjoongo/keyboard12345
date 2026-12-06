@@ -33,7 +33,7 @@ android {
         applicationId = "com.stylokey.keyboard"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
-        minSdk = flutter.minSdkVersion
+        minSdk = 26  // ML Kit GenAI(기기 내 교정) 요구. Android 8.0+
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
@@ -57,6 +57,10 @@ android {
 
 dependencies {
     implementation("com.google.android.gms:play-services-ads:23.6.0")
+    // 기기 내 맞춤법 교정 (Gemini Nano / AICore). 미지원 기기는 런타임에 UNAVAILABLE.
+    implementation("com.google.mlkit:genai-proofreading:1.0.0-beta1")
+    // genai API 가 ListenableFuture 를 돌려주는데 전이 의존성이 빈 stub(9999-empty)로 치환돼 컴파일이 안 된다.
+    implementation("com.google.guava:guava:33.3.1-android")
 }
 
 flutter {

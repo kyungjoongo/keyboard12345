@@ -67,40 +67,70 @@ class FlutterImeService : InputMethodService() {
     // ── 자체 편집 추적 ──────────────────────────────────────────────────────
     // onUpdateSelection은 대상 앱이 비동기로 호출하므로, 빠르게 입력하면 이미
     // 지나간 상태를 뒤늦게 알려 온다. 그 값을 "사용자가 커서를 옮겼다"로 오해하면
-    // 조합 중이던 음절이 제멋대로 확정되어 버린다. 우리가 만든 편집의 결과를
-    // 예측해 두고, 예측과 맞거나 아직 반영되지 않은 편집이 남아 있으면 무시한다.
+    // 조합 중이던 음절이 제멋대로 확정되거나, 반대로 진짜 커서 이동을 삼켜버려
+    // 글자가 엉뚱한 자리에 찍힌다.
+    //
+    // 과거에는 "진행 중 편집 수" 카운터 하나로 구분했는데, onUpdateSelection
+    // 콜백은 편집 1건당 1회로 오지 않는다(여러 편집이 하나로 합쳐지거나, 늦게
+    // 오거나, 아예 안 오기도 함). 카운터가 어긋나면 진짜 커서 이동을 자체 편집으로
+    // 오인해 조합을 끝내지 않아, 다음 글자가 이전 조합 위치에 찍히는 치명적 버그가
+    // 났다. 그래서 카운터 대신 "우리가 예측한 커서 위치"들을 큐로 쌓아 두고,
+    // 도착한 콜백이 그 중 하나와 맞으면 자체 편집(그 지점까지 소비), 아무것과도
+    // 안 맞으면 사용자가 직접 옮긴 것으로 처리한다.
     private var expectedSelStart = -1
     private var expectedSelEnd = -1
     private var composingLen = 0
-    private var selfEditsInFlight = 0
+    private val expectedQueue = ArrayDeque<IntArray>()  // 각 원소 = [selStart, selEnd]
+    // 이미 소비됐거나 지나간 예측 위치들. 늦게/중복 도착한 콜백을 사용자
+    // 커서 이동으로 오인해 조합을 끊지 않도록 최근 것들을 기억해 둔다.
+    private val recentExpected = ArrayDeque<IntArray>()
+
+    /** 편집 하나(또는 배치 하나)를 마친 뒤, 예측된 커서 위치를 큐에 등록 */
+    private fun enqueueExpected() {
+        if (expectedSelEnd < 0) return
+        expectedQueue.addLast(intArrayOf(expectedSelStart, expectedSelEnd))
+        recentExpected.addLast(intArrayOf(expectedSelStart, expectedSelEnd))
+        // 폭주 방지: 예측이 과도하게 쌓이면 오래된 것부터 버린다.
+        while (expectedQueue.size > 32) expectedQueue.removeFirst()
+        while (recentExpected.size > 16) recentExpected.removeFirst()
+    }
 
     /** composing 영역이 [text]로 확정 커밋됨 */
     private fun expectCommit(text: String) {
-        selfEditsInFlight++
+        val hadComposing = composingLen
+        composingLen = 0  // 커서 예측이 시드되지 않았어도 조합 길이는 항상 추적
         if (expectedSelEnd < 0) return
-        expectedSelEnd = expectedSelEnd - composingLen + text.length
+        expectedSelEnd = expectedSelEnd - hadComposing + text.length
         expectedSelStart = expectedSelEnd
-        composingLen = 0
     }
 
     /** composing 영역이 [text]로 교체됨 (빈 문자열이면 조합 종료) */
     private fun expectCompose(text: String) {
-        selfEditsInFlight++
+        val hadComposing = composingLen
+        composingLen = text.length  // 시드 여부와 무관하게 항상 추적
+        if (text.isEmpty()) {
+            // finishComposingText: 글자/커서는 그대로 두고 조합만 확정한다.
+            // (이전 코드는 여기서 커서를 composingLen만큼 앞당겨 예측이 틀렸다.)
+            return
+        }
         if (expectedSelEnd < 0) return
-        expectedSelEnd = expectedSelEnd - composingLen + text.length
+        expectedSelEnd = expectedSelEnd - hadComposing + text.length
         expectedSelStart = expectedSelEnd
-        composingLen = text.length
     }
 
     /** 커서 앞 [n]글자 삭제 */
     private fun expectDelete(n: Int) {
-        selfEditsInFlight++
+        // deleteSurroundingText는 composing 영역 밖(앞)의 글자를 지우므로
+        // composingLen은 유지한다. (깎으면 이후 예측이 전부 어긋난다)
         if (expectedSelEnd < 0) return
         val d = minOf(n, expectedSelEnd)
         expectedSelEnd -= d
         expectedSelStart = expectedSelEnd
-        composingLen = maxOf(0, composingLen - d)
     }
+
+    private var onDeviceProofreader: OnDeviceProofreader? = null
+    private fun onDevice(): OnDeviceProofreader =
+        onDeviceProofreader ?: OnDeviceProofreader(this).also { onDeviceProofreader = it }
 
     override fun onCreate() {
         super.onCreate()
@@ -123,12 +153,14 @@ class FlutterImeService : InputMethodService() {
                         "commitText" -> {
                             val text = call.argument<String>("text") ?: ""
                             expectCommit(text)
+                            enqueueExpected()
                             withInputConnection { ic -> ic.commitText(text, 1) }
                             result.success(null)
                         }
                         "setComposingText" -> {
                             val text = call.argument<String>("text") ?: ""
                             expectCompose(text)
+                            enqueueExpected()
                             withInputConnection { ic ->
                                 if (text.isEmpty()) ic.finishComposingText()
                                 else ic.setComposingText(text, 1)
@@ -143,7 +175,7 @@ class FlutterImeService : InputMethodService() {
                             val composing = call.argument<String>("composing") ?: ""
                             expectCommit(commit)
                             expectCompose(composing)
-                            selfEditsInFlight--  // 배치 1회 = 편집 1회로 계산
+                            enqueueExpected()  // 배치 1회 = 예측 1건
                             withInputConnection { ic ->
                                 ic.beginBatchEdit()
                                 if (commit.isNotEmpty()) ic.commitText(commit, 1)
@@ -153,21 +185,16 @@ class FlutterImeService : InputMethodService() {
                             }
                             result.success(null)
                         }
-                        // 더블탭 업그레이드용: 기존 composing/committed 글자를 지우고 새 글자로 교체
+                        // 더블탭 업그레이드용: 현재 composing 영역을 그대로 교체한다.
+                        // finish -> delete -> compose의 3단계 처리는 빠른 연속 입력에서
+                        // selection 콜백과 엇갈려 자모가 분리되는 원인이 된다.
                         "replaceComposing" -> {
                             val newText = call.argument<String>("text") ?: ""
-                            expectCompose("")   // finishComposingText
-                            expectDelete(1)
                             expectCompose(newText)
-                            selfEditsInFlight -= 2  // 배치 1회 = 편집 1회로 계산
+                            enqueueExpected()
                             withInputConnection { ic ->
-                                ic.beginBatchEdit()
-                                ic.finishComposingText()          // 현재 composing 확정
-                                ic.deleteSurroundingText(1, 0)    // 확정된 글자 삭제
-                                if (newText.isNotEmpty()) {
-                                    ic.setComposingText(newText, 1) // 새 글자 composing으로 설정
-                                }
-                                ic.endBatchEdit()
+                                if (newText.isEmpty()) ic.finishComposingText()
+                                else ic.setComposingText(newText, 1)
                             }
                             result.success(null)
                         }
@@ -175,6 +202,7 @@ class FlutterImeService : InputMethodService() {
                         "switchModeCommit" -> {
                             val text = call.argument<String>("text") ?: ""
                             expectCommit(text)
+                            enqueueExpected()
                             withInputConnection { ic ->
                                 ic.beginBatchEdit()
                                 if (text.isNotEmpty()) {
@@ -187,6 +215,7 @@ class FlutterImeService : InputMethodService() {
                         }
                         "deleteSurroundingText" -> {
                             expectDelete(1)
+                            enqueueExpected()
                             withInputConnection { ic -> ic.deleteSurroundingText(1, 0) }
                             result.success(null)
                         }
@@ -194,6 +223,16 @@ class FlutterImeService : InputMethodService() {
                             val heightDp = call.argument<Int>("height") ?: 350
                             updateViewHeight(heightDp)
                             result.success(null)
+                        }
+                        "onDeviceProofreadStatus" -> {
+                            onDevice().status { result.success(it) }
+                        }
+                        "onDeviceProofreadDownload" -> {
+                            onDevice().download { ok, msg -> result.success(mapOf("ok" to ok, "msg" to msg)) }
+                        }
+                        "onDeviceProofread" -> {
+                            val text = call.argument<String>("text") ?: ""
+                            onDevice().correct(text) { ok, out -> result.success(mapOf("ok" to ok, "text" to out)) }
                         }
                         "getTextBeforeCursor" -> {
                             val length = call.argument<Int>("length") ?: 100
@@ -207,7 +246,7 @@ class FlutterImeService : InputMethodService() {
                             val newText = call.argument<String>("newText") ?: ""
                             expectDelete(oldLen)
                             expectCommit(newText)
-                            selfEditsInFlight--  // 배치 1회 = 편집 1회로 계산
+                            enqueueExpected()  // 배치 1회 = 예측 1건
                             withInputConnection { ic ->
                                 ic.beginBatchEdit()
                                 ic.deleteSurroundingText(oldLen, 0)
@@ -328,7 +367,8 @@ class FlutterImeService : InputMethodService() {
         expectedSelStart = info?.initialSelStart ?: -1
         expectedSelEnd = info?.initialSelEnd ?: -1
         composingLen = 0
-        selfEditsInFlight = 0
+        expectedQueue.clear()
+        recentExpected.clear()
         pendingActions.clear()
     }
 
@@ -339,6 +379,20 @@ class FlutterImeService : InputMethodService() {
         // imeAction도 함께 전달하여 엔터키 동작을 앱에 맞게 자동 전환
         val imeAction = (info?.imeOptions ?: EditorInfo.IME_ACTION_NONE) and EditorInfo.IME_MASK_ACTION
         channel?.invokeMethod("reset", mapOf("imeAction" to imeAction))
+        // 초기 커서를 안 알려주는 입력란(initialSelStart = -1)이면 ExtractedText로
+        // 시드 시도. 예측이 미시드인 채로 남으면 자체 편집 판별이 늦어진다.
+        if (expectedSelStart < 0) {
+            try {
+                val et = currentInputConnection?.getExtractedText(
+                    android.view.inputmethod.ExtractedTextRequest(), 0)
+                if (et != null && et.selectionStart >= 0) {
+                    expectedSelStart = et.startOffset + et.selectionStart
+                    expectedSelEnd = et.startOffset + et.selectionEnd
+                }
+            } catch (_: Exception) {
+                // 일부 앱은 ExtractedText 미지원 — 미시드 유지(콜백에서 시드됨)
+            }
+        }
         // 설정에서 높이가 바뀌었을 수 있으므로 매번 동기화
         val prefs = getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE)
         val heightDp = prefs.getLong("flutter.keyboardHeight", 350L).toInt()
@@ -357,26 +411,49 @@ class FlutterImeService : InputMethodService() {
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
 
-        // 1) 우리가 만든 편집의 결과가 그대로 도착 → 최신 상태를 따라잡았다.
+        // 1) 큐에 쌓아 둔 "우리가 예측한 커서 위치" 중 하나와 맞으면 자체 편집이
+        //    반영된 것. 그 지점까지(합쳐져 건너뛴 앞선 예측들 포함) 소비하고 끝낸다.
+        //    콜백이 편집과 1:1로 오지 않아도(합쳐짐·지연·누락) 정확히 구분된다.
+        run {
+            var matchIdx = -1
+            for (i in expectedQueue.indices) {
+                val s = expectedQueue[i]
+                if (s[0] == newSelStart && s[1] == newSelEnd) { matchIdx = i; break }
+            }
+            if (matchIdx >= 0) {
+                repeat(matchIdx + 1) { expectedQueue.removeFirst() }
+                expectedSelStart = newSelStart
+                expectedSelEnd = newSelEnd
+                return
+            }
+        }
+        // 2) 큐가 비었어도 현재 예측 위치와 같다면 이미 동기화된 상태 → 무시.
         if (newSelStart == expectedSelStart && newSelEnd == expectedSelEnd) {
-            selfEditsInFlight = 0
             return
         }
-        // 2) 아직 반영되지 않은 자체 편집이 남아 있다 → 뒤늦게 도착한(stale) 콜백이므로 무시.
-        //    빠르게 타이핑할 때 이 콜백을 커서 이동으로 오인해 조합이 끊기던 문제.
-        if (selfEditsInFlight > 0) {
-            selfEditsInFlight--
+        // 2.5) 이미 소비한 예측 위치와 같다 → 늦게/중복 도착한 콜백.
+        //      사용자 이동으로 오인해 조합을 끊으면 음절이 쪼개진다.
+        if (recentExpected.any { it[0] == newSelStart && it[1] == newSelEnd }) {
             return
         }
-        // 3) 여기까지 왔다면 사용자가 직접 커서를 옮긴 것.
-        //    composing 영역이 있는 상태에서 커서가 composing 끝 밖으로 이동했으면
-        //    composing 확정 + composer 초기화.
-        if (candidatesStart >= 0 && candidatesEnd >= 0 &&
-            (newSelStart != newSelEnd || newSelEnd != candidatesEnd)) {
+        // 2.7) 예측이 아직 시드되지 않았다면(초기 커서를 안 알려주는 입력란)
+        //      자체 편집인지 판별할 수 없다. 리셋하지 말고 위치만 받아들인다 —
+        //      여기서 리셋하면 키를 누를 때마다 조합이 끊겨 음절이 쪼개졌다.
+        if (expectedSelStart < 0) {
+            expectedSelStart = newSelStart
+            expectedSelEnd = newSelEnd
+            return
+        }
+        // 3) 어떤 예측과도 안 맞는다 → 사용자가 직접 커서를 옮긴 것.
+        //    남은 예측을 모두 버리고(이제 무의미), composing을 확정한 뒤
+        //    composer를 초기화해 다음 글자가 "진짜 커서 위치"에서 조합되게 한다.
+        expectedQueue.clear()
+        recentExpected.clear()
+        if (composingLen > 0 || (candidatesStart >= 0 && candidatesEnd >= 0)) {
             currentInputConnection?.finishComposingText()
-            composingLen = 0
-            channel?.invokeMethod("cursorMoved", null)
         }
+        composingLen = 0
+        channel?.invokeMethod("cursorMoved", null)
         expectedSelStart = newSelStart
         expectedSelEnd = newSelEnd
     }

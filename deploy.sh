@@ -1,14 +1,11 @@
 #!/bin/bash
 set -e
 
-# ── StyloKey 빌드 & Google Drive 배포 스크립트 ──────────────────────────────
+# ── StyloKey 빌드 & Firebase Hosting 배포 ─────────────────────────────────
 
-FLUTTER="/Users/gilzako/Downloads/flutter/bin/flutter"
-PROJECT_DIR="/Users/gilzako/IdeaProjects/keyboard12345"
+PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APK_DIR="$PROJECT_DIR/build/app/outputs/flutter-apk"
-GDRIVE_FOLDER="StyloKey"
-TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
-APK_NAME="stylokey_${TIMESTAMP}.apk"
+RELEASE_TAG="v1.0.2"
 
 echo "══════════════════════════════════════════"
 echo "  StyloKey 빌드 & 배포"
@@ -18,20 +15,27 @@ echo "════════════════════════�
 echo ""
 echo "▶ [1/3] 릴리즈 APK 빌드 중..."
 cd "$PROJECT_DIR"
-$FLUTTER build apk --release
+flutter build apk --release
 
 # 2. 타임스탬프 파일명으로 복사
 echo ""
-echo "▶ [2/3] Google Drive 업로드 중... (gdrive:/$GDRIVE_FOLDER/$APK_NAME)"
-rclone mkdir "gdrive:$GDRIVE_FOLDER"
-rclone copyto "$APK_DIR/app-release.apk" "gdrive:$GDRIVE_FOLDER/$APK_NAME"
+echo "▶ [2/3] GitHub Release APK 업로드 중..."
+cp "$APK_DIR/app-release.apk" "$PROJECT_DIR/build/stylokey_latest.apk"
+if gh release view "$RELEASE_TAG" --repo kyungjoongo/keyboard12345 >/dev/null 2>&1; then
+  gh release upload "$RELEASE_TAG" "$PROJECT_DIR/build/stylokey_latest.apk" \
+    --repo kyungjoongo/keyboard12345 --clobber
+else
+  gh release create "$RELEASE_TAG" "$PROJECT_DIR/build/stylokey_latest.apk" \
+    --repo kyungjoongo/keyboard12345 --title "StyloKey 1.0.2" \
+    --notes "빠른 연속 입력 안정화 버전"
+fi
 
-# 3. 최신 버전도 덮어쓰기 (항상 같은 이름으로 접근 가능)
-rclone copyto "$APK_DIR/app-release.apk" "gdrive:$GDRIVE_FOLDER/stylokey_latest.apk"
+echo "▶ [3/3] Firebase Hosting 배포 중..."
+firebase deploy --only hosting --project stylokey
 
 echo ""
 echo "══════════════════════════════════════════"
 echo "  ✅ 배포 완료!"
-echo "  📁 gdrive:/$GDRIVE_FOLDER/$APK_NAME"
-echo "  📁 gdrive:/$GDRIVE_FOLDER/stylokey_latest.apk"
+echo "  🌐 https://stylokey.web.app"
+echo "  📦 https://github.com/kyungjoongo/keyboard12345/releases/download/$RELEASE_TAG/stylokey_latest.apk"
 echo "══════════════════════════════════════════"

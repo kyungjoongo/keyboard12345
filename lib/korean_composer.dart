@@ -249,6 +249,13 @@ class KoreanComposer {
     return '';
   }
 
+  /// 현재 음절에 받침이 있는지 여부.
+  ///
+  /// 축약 자판의 연타 입력에서 같은 자음이 다시 들어왔을 때, 이를 쌍자음으로
+  /// 바꿀지(초성 연타) 다음 음절의 초성으로 넘길지(받침 뒤 연타) 구분하는 데
+  /// 사용한다. 예: `ㄱ, ㄱ`만 누르면 `ㄲ`, `머, ㄱ, ㄱ, ㅗ`는 `먹고`.
+  bool get hasFinalConsonant => _jong_.isNotEmpty;
+
   /// 더블탭 업그레이드 후: 현재 홀로 선 초성을 직전 음절의 종성과 겹받침으로 병합 시도.
   /// 예: "만" 확정 + "ㅎ" 조합 중 → "많" 조합 중으로 병합.
   /// 성공하면 true 반환 — 호출자는 InputConnection에서 직전 확정 글자를 삭제해야 함.
@@ -270,6 +277,23 @@ class KoreanComposer {
       return true;
     }
     return false;
+  }
+
+  /// 받침 분리 판정 소급 취소: 직전 확정 음절(예: 십)과 홀로 선 초성(ㅂ)을
+  /// 받침 승격(싶)으로 되돌린다. 분리 직후 다음 키가 자음/공백이어서 초성이
+  /// 홀로 남게 될 때 호출된다. 성공 시 호출자는 직전 확정 글자를 지워야 한다.
+  bool undoJongSplit(String splitKey, String upgraded) {
+    // 홀로 선 초성 == 분리된 키, 직전 음절의 받침도 같은 키여야 한다
+    if (_cho_ != splitKey || _jung_.isNotEmpty || _jong_.isNotEmpty) return false;
+    if (_prevJung.isEmpty || _prevJong != splitKey) return false;
+    if (!_jongIdx.containsKey(upgraded)) return false;
+    _cho_ = _prevCho;
+    _jung_ = _prevJung;
+    _jong_ = upgraded;
+    _prevCho = '';
+    _prevJung = '';
+    _prevJong = '';
+    return true;
   }
 
   /// Commit everything and reset.
