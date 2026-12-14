@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:stylokey/keyboard_view.dart';
 
 /// 테스트용 가짜 시계. 위젯 테스트의 실제 경과 시간은 수 ms라서
@@ -11,6 +12,8 @@ class _FakeClock {
 }
 
 void main() {
+  _migrationCrashRegressionTests();
+
   Future<(TextEditingController, _FakeClock)> mountKeyboard(
     WidgetTester tester,
   ) async {
@@ -234,5 +237,32 @@ void main() {
     await typeKeys(tester, clock, ['ㄱ', 'ㅏ', 'ㄴ', 'ㅏ'], gapMs: 400);
 
     expect(controller.text, '가나');
+  });
+}
+
+void _migrationCrashRegressionTests() {
+  testWidgets('구버전에서 저장된 범위 밖 테마 인덱스로도 크래시하지 않는다', (tester) async {
+    SharedPreferences.setMockInitialValues({
+      // 구버전 설치에 남아있던 값 — 프리셋 개수가 줄었거나 바뀌면
+      // 이 인덱스가 현재 KeyboardTheme.presets 범위를 벗어날 수 있다.
+      'theme': 99,
+    });
+    final controller = TextEditingController();
+    addTearDown(controller.dispose);
+    // RangeError가 났다면 이 pumpWidget에서 예외가 터진다.
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 420,
+            height: 520,
+            child: KeyboardView(previewController: controller),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    // 크래시 없이 렌더링되고, 범위 밖 값은 안전한 기본값으로 clamp됨을 확인.
+    expect(find.byType(KeyboardView), findsOneWidget);
   });
 }

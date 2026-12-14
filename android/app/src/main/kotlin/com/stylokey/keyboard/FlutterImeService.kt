@@ -31,6 +31,15 @@ class FlutterImeService : InputMethodService() {
     // ── Prevent IME from going full-screen ─────────────────────────────────
     override fun onEvaluateFullscreenMode(): Boolean = false
 
+    /** 구버전이 Int로 저장한 값도 안전하게 읽는다 (마이그레이션 ClassCastException 방지) */
+    private fun storedHeightDp(prefs: android.content.SharedPreferences): Int {
+        return try {
+            prefs.getLong("flutter.keyboardHeight", 350L).toInt()
+        } catch (_: ClassCastException) {
+            try { prefs.getInt("flutter.keyboardHeight", 350) } catch (_: Throwable) { 350 }
+        } catch (_: Throwable) { 350 }
+    }
+
     // ── InputConnection 직렬 실행 큐 ────────────────────────────────────────
     // currentInputConnection이 일시적으로 null이면 해당 편집만 지연되어 뒤따르는
     // 편집보다 나중에 적용될 수 있다(= 글자 순서가 뒤바뀜). 큐에 쌓아 두고
@@ -149,6 +158,8 @@ class FlutterImeService : InputMethodService() {
                 "com.example.keyboard12345/ime"
             ).apply {
                 setMethodCallHandler { call, result ->
+                    // 방어: 핸들러 내부 예외가 IME 프로세스 전체를 죽이지 않게 한다.
+                    try {
                     when (call.method) {
                         "commitText" -> {
                             val text = call.argument<String>("text") ?: ""
@@ -236,7 +247,10 @@ class FlutterImeService : InputMethodService() {
                         }
                         "getTextBeforeCursor" -> {
                             val length = call.argument<Int>("length") ?: 100
-                            withInputConnection { ic ->
+                            val ic = currentInputConnection
+                            if (ic == null) {
+                                result.success("")
+                            } else {
                                 val text = ic.getTextBeforeCursor(length, 0)
                                 result.success(text?.toString() ?: "")
                             }
@@ -298,6 +312,10 @@ class FlutterImeService : InputMethodService() {
                         }
                         else -> result.notImplemented()
                     }
+                    } catch (t: Throwable) {
+                        android.util.Log.e("StyloKey", "IME channel error: ${call.method}", t)
+                        try { result.error("ime_error", t.toString(), null) } catch (_: Throwable) {}
+                    }
                 }
             }
         }
@@ -316,8 +334,8 @@ class FlutterImeService : InputMethodService() {
         // Flutter는 int를 Long으로 저장하므로 getLong 사용
         val density = resources.displayMetrics.density
         val prefs = getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE)
-        val storedHeightDp = prefs.getLong("flutter.keyboardHeight", 350L).toInt()
-        val keyboardHeight = (storedHeightDp * density).toInt()
+        val heightDpValue = storedHeightDp(prefs)
+        val keyboardHeight = (heightDpValue * density).toInt()
 
         // IME 윈도우 높이를 keyboardHeight로만 고정 (네비게이션 바 패딩 추가 시 앱 화면을 과도하게 가림)
         val container = FrameLayout(this)
@@ -395,7 +413,7 @@ class FlutterImeService : InputMethodService() {
         }
         // 설정에서 높이가 바뀌었을 수 있으므로 매번 동기화
         val prefs = getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE)
-        val heightDp = prefs.getLong("flutter.keyboardHeight", 350L).toInt()
+        val heightDp = storedHeightDp(prefs)
         updateViewHeight(heightDp)
         // 네비게이션 바 높이를 Flutter에 전달 (Flutter 엔진 준비 후 전송)
         val navHeight = getNavBarHeightDp()
@@ -410,6 +428,7 @@ class FlutterImeService : InputMethodService() {
         candidatesStart: Int, candidatesEnd: Int
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        try {
 
         // 1) 큐에 쌓아 둔 "우리가 예측한 커서 위치" 중 하나와 맞으면 자체 편집이
         //    반영된 것. 그 지점까지(합쳐져 건너뛴 앞선 예측들 포함) 소비하고 끝낸다.
@@ -456,6 +475,9 @@ class FlutterImeService : InputMethodService() {
         channel?.invokeMethod("cursorMoved", null)
         expectedSelStart = newSelStart
         expectedSelEnd = newSelEnd
+        } catch (t: Throwable) {
+            android.util.Log.e("StyloKey", "onUpdateSelection error", t)
+        }
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {

@@ -727,7 +727,10 @@ class _KeyboardViewState extends State<KeyboardView> {
         }
         _hapticEnabled = prefs.getBool('haptic') ?? false;
         _soundEnabled = prefs.getBool('sound') ?? false;
-        _themeIndex = prefs.getInt('theme') ?? 0;
+        // 구버전/다른 빌드가 저장한 인덱스가 현재 프리셋 범위를 벗어나도
+        // RangeError로 키보드가 죽지 않게 clamp (마이그레이션 크래시 방지)
+        _themeIndex = (prefs.getInt('theme') ?? 0)
+            .clamp(0, KeyboardTheme.presets.length - 1);
         _keyboardHeight = height;
         _showNumberRow = prefs.getBool('showNumberRow') ?? false;
         _langToggleMode = prefs.getInt('langToggleMode') ?? 0;

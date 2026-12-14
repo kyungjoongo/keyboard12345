@@ -100,7 +100,13 @@ class _PreviewEmbedAppState extends State<_PreviewEmbedApp> {
 
 @pragma('vm:entry-point')
 void imeMain() async {
-  await _initApp();
+  // Firebase 초기화 실패가 키보드 자체를 죽이지 않게 방어.
+  // (IME 프로세스에서 초기화가 실패해도 입력 기능은 동작해야 한다)
+  try {
+    await _initApp();
+  } catch (_) {
+    WidgetsFlutterBinding.ensureInitialized();
+  }
   runApp(const _ImeApp());
 }
 
