@@ -4,8 +4,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:stylokey/keyboard_view.dart';
 
 /// 테스트용 가짜 시계. 위젯 테스트의 실제 경과 시간은 수 ms라서
-/// 바운스 필터(40ms)·연타 판정(일반 250ms, 받침 자리 150ms)을
-/// 결정적으로 검증할 수 없다.
+/// 바운스 필터(40ms)·연타 판정(일반 250ms, 받침 자리 600ms — NeoStylo
+/// "Medium" 프리셋과 동일)을 결정적으로 검증할 수 없다.
 class _FakeClock {
   int ms = 100000;
   void advance(int delta) => ms += delta;
@@ -38,8 +38,8 @@ void main() {
     return (controller, clock);
   }
 
-  /// [gapMs] 간격(기본 80ms: 바운스 40ms 초과, 쌍자음 연타창 150ms 미만)으로
-  /// 자판을 순서대로 누른다. 음절 경계를 넘는 일반 타이핑은 200ms를 쓴다.
+  /// [gapMs] 간격(기본 80ms: 바운스 40ms 초과, 쌍자음 연타창 600ms 미만)으로
+  /// 자판을 순서대로 누른다. 음절 경계를 넘는 일반 타이핑은 650ms를 쓴다.
   Future<void> typeKeys(
     WidgetTester tester,
     _FakeClock clock,
@@ -161,12 +161,13 @@ void main() {
     expect(controller.text, '가');
   });
 
-  testWidgets('일정한 리듬의 격음 더블탭도 다음 자음에서 소급 교정된다 — 싶다', (tester) async {
+  testWidgets('연타창(600ms) 안의 격음 더블탭도 다음 자음에서 소급 교정된다 — 싶다',
+      (tester) async {
     final (controller, clock) = await mountKeyboard(tester);
 
-    // 전부 160ms 일정 리듬: ㅂㅂ이 일단 받침+초성으로 분리되지만,
-    // 다음 키가 자음(ㄷ)이라 '십ㅂ' → '싶'으로 소급 교정되어야 한다.
-    await typeKeys(tester, clock, ['ㅅ', 'ㅣ', 'ㅂ', 'ㅂ', 'ㄷ', 'ㅏ'], gapMs: 160);
+    // ㅂㅂ이 일단 받침+초성으로 분리되지만, 다음 키가 자음(ㄷ)이라
+    // '십ㅂ' → '싶'으로 소급 교정되어야 한다.
+    await typeKeys(tester, clock, ['ㅅ', 'ㅣ', 'ㅂ', 'ㅂ', 'ㄷ', 'ㅏ'], gapMs: 300);
 
     expect(controller.text, '싶다');
   });
@@ -174,23 +175,24 @@ void main() {
   testWidgets('격음 더블탭 뒤 공백도 소급 교정된다 — 앞', (tester) async {
     final (controller, clock) = await mountKeyboard(tester);
 
-    await typeKeys(tester, clock, ['ㅇ', 'ㅏ', 'ㅂ', 'ㅂ', ' '], gapMs: 160);
+    await typeKeys(tester, clock, ['ㅇ', 'ㅏ', 'ㅂ', 'ㅂ', ' '], gapMs: 300);
 
     expect(controller.text, '앞 ');
   });
 
-  testWidgets('보통 속도 더블탭도 리듬이 끊기면 승격된다 — 피코트', (tester) async {
+  testWidgets('연타창(600ms) 안이면 보통 속도로 쳐도 승격된다 — 피코트', (tester) async {
     final (controller, clock) = await mountKeyboard(tester);
 
-    // 타이핑 리듬 300ms, 더블탭만 180ms: 150ms보다 느려도
-    // 직전 간격의 70%(210ms)보다 빠르므로 의도적 더블탭으로 본다.
-    await typeKeys(tester, clock, ['ㅂ', 'ㅂ', 'ㅣ']);
-    await typeKeys(tester, clock, ['ㄱ'], gapMs: 300);
-    await typeKeys(tester, clock, ['ㄱ'], gapMs: 180);
-    await typeKeys(tester, clock, ['ㅗ'], gapMs: 300);
-    await typeKeys(tester, clock, ['ㄷ'], gapMs: 300);
-    await typeKeys(tester, clock, ['ㄷ'], gapMs: 180);
-    await typeKeys(tester, clock, ['ㅡ'], gapMs: 300);
+    // NeoStylo "Medium(600ms)" 기본값과 동일: 같은 자음이 600ms 안에
+    // 다시 들어오면 격음으로 승격한다. 리듬(직전 간격)은 더 이상 보지
+    // 않는다 — NeoStylo도 고정 임계값만 본다.
+    await typeKeys(tester, clock, ['ㅂ', 'ㅂ', 'ㅣ'], gapMs: 500);
+    await typeKeys(tester, clock, ['ㄱ'], gapMs: 500);
+    await typeKeys(tester, clock, ['ㄱ'], gapMs: 500);
+    await typeKeys(tester, clock, ['ㅗ'], gapMs: 500);
+    await typeKeys(tester, clock, ['ㄷ'], gapMs: 500);
+    await typeKeys(tester, clock, ['ㄷ'], gapMs: 500);
+    await typeKeys(tester, clock, ['ㅡ'], gapMs: 500);
 
     expect(controller.text, '피코트');
   });
@@ -205,7 +207,7 @@ void main() {
     expect(controller.text, '준천');
   });
 
-  testWidgets('받침 자리의 빠른 연타(<150ms)는 획 추가가 된다 — 부엌', (tester) async {
+  testWidgets('받침 자리의 빠른 연타(<600ms)는 획 추가가 된다 — 부엌', (tester) async {
     final (controller, clock) = await mountKeyboard(tester);
 
     await typeKeys(tester, clock, ['ㅂ', 'ㅜ', 'ㅇ', 'ㅓ', 'ㄱ', 'ㄱ']);
@@ -213,13 +215,26 @@ void main() {
     expect(controller.text, '부엌');
   });
 
-  testWidgets('음절 경계의 연속 자음(>=150ms)은 받침+초성으로 보존된다 — 먹고',
+  testWidgets('음절 경계의 연속 자음(>=600ms)은 받침+초성으로 보존된다 — 먹고',
       (tester) async {
     final (controller, clock) = await mountKeyboard(tester);
 
-    await typeKeys(tester, clock, ['ㅁ', 'ㅓ', 'ㄱ', 'ㄱ', 'ㅗ'], gapMs: 200);
+    await typeKeys(tester, clock, ['ㅁ', 'ㅓ', 'ㄱ', 'ㄱ', 'ㅗ'], gapMs: 650);
 
     expect(controller.text, '먹고');
+  });
+
+  testWidgets('NeoStylo와 동일하게: 받침 자리를 600ms 안에 빠르게 치면 격음 승격이 '
+      '우선된다 — 먹고도 머코가 될 수 있음', (tester) async {
+    final (controller, clock) = await mountKeyboard(tester);
+
+    // NeoStylo의 실제 동작: 음절 경계 여부와 무관하게 같은 자음이 임계값
+    // 안에 들어오면 무조건 격음으로 합친다. 이 키보드도 동일한 트리거를
+    // 쓰므로, 임계값보다 빠르게 치면 "먹고"도 "머코"가 될 수 있다 —
+    // 이는 버그가 아니라 원본과 동일한 사양이다.
+    await typeKeys(tester, clock, ['ㅁ', 'ㅓ', 'ㄱ', 'ㄱ', 'ㅗ'], gapMs: 200);
+
+    expect(controller.text, '머코');
   });
 
   testWidgets('빠르게 입력한 달라가 연타 업그레이드로 바뀌지 않는다', (tester) async {

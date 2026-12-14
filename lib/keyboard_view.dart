@@ -843,15 +843,19 @@ class _KeyboardViewState extends State<KeyboardView> {
     return false;
   }
 
-  // 연타 판정창. 일반 자리는 250ms. 받침 자리의 ㄱㄱ은 "피코(승격)"와
-  // "먹고(받침+새 초성)"가 겹치는데, 고정 시간으론 못 가른다(보통 더블탭이
-  // 150ms보다 느려서 피코트가 픽ㄱ…로 깨졌다). 대신 타이핑 리듬을 본다:
-  // 의도적 더블탭은 직전 키 간격보다 뚜렷이 빠르고(<70%), 먹고처럼 흐르는
-  // 입력은 일정한 리듬이라 비슷하다.
+  // 연타 판정창(숫자/마침표용). 한글 연타는 별도 _hangulDoubleTapMs를 쓴다.
   static const _doubleTapMs = 250;
-  static const _jongUpgradeMs = 150;      // 이 이하는 리듬과 무관하게 승격
-  static const _rhythmRatio = 0.7;        // 직전 간격 대비 이 비율보다 빠르면 승격
-  int _prevKeyGapMs = 0;                  // 직전 키 간격 (리듬 기준)
+
+  // 한글 자모 연타창. NeoStylo(이 키보드가 참고한 원조 넥타이식 키보드)의
+  // "자음 타이머(Consonants Timer)" 설정과 동일한 방식·기본값: 같은 자음을
+  // 이 시간 안에 다시 누르면 격음으로 승격한다(ㄱㄱ→ㅋ 등, 고정 임계값
+  // 하나만 본다 — 리듬·비율 비교 없음). NeoStylo 프리셋은
+  // 200/300/400/600(Medium, 기본값)/800ms. 임계값을 넘기면 자동으로
+  // 일반 입력 경로로 떨어져 받침+새 초성으로 보존된다(먹고) — NeoStylo도
+  // 정확히 이렇게 동작한다(타이핑 속도에만 의존, 별도 분기 없음). 다만
+  // 이 키보드는 그 경우에도 다음 키를 보고 소급 교정한다(_splitUndo) —
+  // NeoStylo에는 없는 보너스 안전장치.
+  static const _hangulDoubleTapMs = 600;  // NeoStylo "Medium(600ms)" 기본값
   // 받침 분리 판정 직후, 다음 키로 소급 교정할 때 쓸 정보 (분리키, 승격자)
   (String, String)? _splitUndo;
 
@@ -1148,9 +1152,6 @@ class _KeyboardViewState extends State<KeyboardView> {
       _flushComposer();
       return;
     }
-    // 직전 키에서 받침 분리로 초성이 홀로 남은 상태라면, 이번 키로 판정을
-    // 확정한다: 모음이면 분리가 맞고(먹고), 자음/공백이면 홀로 남는 자음은
-    // 있을 수 없으므로 받침 승격(싶다)으로 소급 교정한다.
     final splitUndo = _splitUndo;
     _splitUndo = null;
     if (splitUndo != null && !KoreanComposer.isVowel(key)) {
@@ -1172,8 +1173,11 @@ class _KeyboardViewState extends State<KeyboardView> {
 
     final nowMs = _nowMs();
     final gapMs = nowMs - _lastKeyMs;
-    final prevGapMs = _prevKeyGapMs;
-    final isRepeat = key == _lastKey && gapMs < _doubleTapMs;
+    // NeoStylo와 동일하게 한글 연타는 단일 고정 임계값(_hangulDoubleTapMs)
+    // 하나로만 판정한다. 이 창을 넘기면 isRepeat가 자연히 false가 되어
+    // 아래 모든 업그레이드 분기를 건너뛰고 맨 아래 일반 입력 경로로
+    // 떨어진다 — 그게 곧 NeoStylo의 "split"(받침+새 초성 보존) 결과다.
+    final isRepeat = key == _lastKey && gapMs < _hangulDoubleTapMs;
 
     if (isRepeat) {
       _tapCount++;
@@ -1182,27 +1186,6 @@ class _KeyboardViewState extends State<KeyboardView> {
     }
     _lastKey = key;
     _lastKeyMs = nowMs;
-    _prevKeyGapMs = gapMs;
-
-    // 받침 자리의 연타는 "피코(ㄱㄱ→ㅋ 승격)"일 수도, "먹고(받침ㄱ+초성ㄱ)"일
-    // 수도 있다. 승격으로 보는 경우: 아주 빠른 연타(<150ms)거나, 직전 키
-    // 간격보다 뚜렷이 빠른 연타(리듬 끊김 = 의도적 더블탭). 먹고처럼 일정한
-    // 리듬으로 흐르는 입력만 받침+새 초성으로 분리하고, 이번 탭을 새 음절의
-    // 첫 탭으로 취급해 연타 카운트를 되돌린다.
-    final deliberateDoubleTap = gapMs < _jongUpgradeMs ||
-        (prevGapMs > 0 && gapMs < prevGapMs * _rhythmRatio);
-    if (isRepeat && _tapCount == 2 && _composer.hasFinalConsonant &&
-        !deliberateDoubleTap) {
-      _tapCount = 1;
-      _composer.input(key);
-      _flushComposer();
-      // 다음 키가 자음/공백이면 이 초성이 홀로 남는다 → 소급 교정 대비 기록
-      final upgraded = _keyUpgrade[key];
-      if (upgraded != null && _composer.currentConsonant == key) {
-        _splitUndo = (key, upgraded);
-      }
-      return;
-    }
 
     // ── 3번 탭: 쌍자음 (ㄱ×3→ㄲ 등) ──────────────────────────────────────
     if (_tapCount == 3 && _keyUpgrade3.containsKey(key)) {
@@ -1248,9 +1231,21 @@ class _KeyboardViewState extends State<KeyboardView> {
       return;
     }
 
-    // ── 1번 탭 (또는 4번 이상): 일반 입력 ────────────────────────────────
+    // ── 1번 탭 (또는 4번 이상, 혹은 연타창을 넘긴 반복) ───────────────────
+    // 연타창(_hangulDoubleTapMs)을 넘긴 받침 자리 반복은 여기로 떨어져
+    // NeoStylo와 동일하게 받침+새 초성으로 보존된다(먹고).
+    final hadFinal = _composer.hasFinalConsonant;
     _composer.input(key);
     _flushComposer();
+    // 그 결과 홀로 선 초성이 됐다면(받침이 분리되어 새 초성만 남음) 소급
+    // 교정 대비 기록 — 다음 키가 자음/공백이면 "싶다"처럼 되돌린다.
+    // NeoStylo에는 없는 보너스 안전장치.
+    if (hadFinal) {
+      final upgraded = _keyUpgrade[key];
+      if (upgraded != null && _composer.currentConsonant == key) {
+        _splitUndo = (key, upgraded);
+      }
+    }
     // 키보드 UI 자체는 변하지 않으므로 setState 불필요
   }
 
